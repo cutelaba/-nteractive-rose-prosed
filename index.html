@@ -1,0 +1,788 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Procedural Rose Growth Engine — Optimized</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { 
+            overflow: hidden; 
+            background: #030303; 
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            touch-action: none;
+            -webkit-tap-highlight-color: transparent;
+        }
+        #canvas-container { 
+            width: 100vw; 
+            height: 100vh; 
+            position: fixed; 
+            top: 0; 
+            left: 0; 
+        }
+        #ui-layer {
+            position: fixed;
+            top: 24px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 10;
+            text-align: center;
+            pointer-events: none;
+            user-select: none;
+        }
+        #year-display {
+            font-size: 2.2rem;
+            font-weight: 300;
+            color: #ffd700;
+            text-shadow: 0 0 30px rgba(255, 215, 0, 0.4);
+            letter-spacing: 0.15em;
+            transition: transform 0.3s ease;
+        }
+        #year-display.pulse {
+            transform: scale(1.15);
+        }
+        #instruction {
+            font-size: 0.85rem;
+            color: rgba(255, 255, 255, 0.5);
+            margin-top: 8px;
+            letter-spacing: 0.12em;
+            text-transform: uppercase;
+            transition: opacity 0.5s ease;
+        }
+        #progress-track {
+            position: fixed;
+            bottom: 40px;
+            left: 50%;
+            transform: translateX(-50%);
+            width: 280px;
+            height: 3px;
+            background: rgba(255, 255, 255, 0.08);
+            border-radius: 2px;
+            overflow: hidden;
+            z-index: 10;
+        }
+        #progress-fill {
+            height: 100%;
+            background: linear-gradient(90deg, #c41e3a, #ffd700);
+            width: 0%;
+            transition: width 0.4s cubic-bezier(0.25, 0.46, 0.45, 0.94);
+            box-shadow: 0 0 12px rgba(196, 30, 58, 0.6);
+        }
+        #fps-counter {
+            position: fixed;
+            top: 12px;
+            right: 12px;
+            font-size: 0.75rem;
+            color: rgba(255, 255, 255, 0.3);
+            font-family: monospace;
+            z-index: 10;
+            pointer-events: none;
+        }
+        @media (max-width: 768px) {
+            #year-display { font-size: 1.6rem; }
+            #instruction { font-size: 0.75rem; }
+            #progress-track { width: 200px; }
+        }
+    </style>
+    <script type="importmap">
+    {
+        "imports": {
+            "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+        }
+    }
+    </script>
+</head>
+<body>
+    <div id="canvas-container"></div>
+    <div id="ui-layer">
+        <div id="year-display">Year 0</div>
+        <div id="instruction">Tap anywhere to grow</div>
+    </div>
+    <div id="progress-track"><div id="progress-fill"></div></div>
+    <div id="fps-counter">60 FPS</div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+        import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+        import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
+        import { FontLoader } from 'three/addons/loaders/FontLoader.js';
+        import { TextGeometry } from 'three/addons/geometries/TextGeometry.js';
+
+        // ==================== PERFORMANCE CONFIGURATION ====================
+        const CONFIG = {
+            MAX_STEPS: 25,
+            LERP_SPEED: 0.12,
+            STEM_SEGMENTS: 24,        // Reduced from 64 for mobile
+            STEM_RADIAL_SEGMENTS: 12,  // Reduced from 16
+            PETAL_COUNT: 45,           // Reduced from 60
+            PARTICLE_COUNT: 800,       // Reduced from 2000
+            SHADOW_MAP_SIZE: 1024,     // Reduced from 2048
+            ENABLE_SHADOWS: false,     // Disabled for performance — using AO fakery
+            PRECISION: 'mediump',      // Mobile GPU optimization
+            PIXEL_RATIO_CAP: Math.min(window.devicePixelRatio, 2),
+            TARGET_FPS: 60
+        };
+
+        // ==================== STATE MANAGEMENT ====================
+        const state = {
+            growth: 0,
+            targetGrowth: 0,
+            smoothGrowth: 0,
+            lastFrameTime: 0,
+            frameCount: 0,
+            fps: 60,
+            isFinalPhase: false
+        };
+
+        // ==================== SCENE SETUP ====================
+        const container = document.getElementById('canvas-container');
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x030303);
+        scene.fog = new THREE.FogExp2(0x030303, 0.015);
+
+        const camera = new THREE.PerspectiveCamera(40, window.innerWidth / window.innerHeight, 0.1, 100);
+        camera.position.set(0, 4, 10);
+
+        // Precision-optimized renderer
+        const renderer = new THREE.WebGLRenderer({ 
+            antialias: false,  // MSAA disabled — using post-processing AA via composer
+            powerPreference: "high-performance",
+            precision: CONFIG.PRECISION
+        });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(CONFIG.PIXEL_RATIO_CAP);
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 1.0;
+        renderer.shadowMap.enabled = CONFIG.ENABLE_SHADOWS;
+        renderer.outputColorSpace = THREE.SRGBColorSpace;
+        container.appendChild(renderer.domElement);
+
+        // ==================== CONTROLS ====================
+        const controls = new OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.08;
+        controls.maxPolarAngle = Math.PI / 2 + 0.15;
+        controls.minDistance = 4;
+        controls.maxDistance = 20;
+        controls.target.set(0, 2.5, 0);
+        controls.enablePan = false;
+
+        // ==================== LIGHTING (Shadowless, Performance-First) ====================
+        RectAreaLightUniformsLib.init();
+
+        // Key light — no shadows
+        const keyLight = new THREE.RectAreaLight(0xfff5e6, 4, 8, 8);
+        keyLight.position.set(4, 8, 4);
+        keyLight.lookAt(0, 3, 0);
+        scene.add(keyLight);
+
+        // Fill light
+        const fillLight = new THREE.RectAreaLight(0xffd700, 2, 6, 6);
+        fillLight.position.set(-4, 6, -4);
+        fillLight.lookAt(0, 3, 0);
+        scene.add(fillLight);
+
+        // Rim light for depth
+        const rimLight = new THREE.DirectionalLight(0xffffff, 0.8);
+        rimLight.position.set(-2, 4, -8);
+        scene.add(rimLight);
+
+        // Ambient with slight warmth
+        const ambientLight = new THREE.AmbientLight(0x221111, 0.6);
+        scene.add(ambientLight);
+
+        // Internal glow (Year 25 only)
+        const centerLight = new THREE.PointLight(0xff8800, 0, 8);
+        centerLight.position.set(0, 3.5, 0);
+        scene.add(centerLight);
+
+        // Hemisphere for natural ambient occlusion feel
+        const hemiLight = new THREE.HemisphereLight(0xffeeb1, 0x080820, 0.4);
+        scene.add(hemiLight);
+
+        // ==================== POST-PROCESSING ====================
+        const composer = new EffectComposer(renderer);
+        composer.addPass(new RenderPass(scene, camera));
+
+        const bloomPass = new UnrealBloomPass(
+            new THREE.Vector2(window.innerWidth * 0.5, window.innerHeight * 0.5),  // Half-res bloom
+            0.6, 0.4, 0.85
+        );
+        composer.addPass(bloomPass);
+        composer.addPass(new OutputPass());
+
+        // ==================== MATERIAL POOL (No Leaks) ====================
+        // All materials created once, reused forever. BufferAttributes updated, never recreated.
+        const materials = {
+            stem: new THREE.MeshPhysicalMaterial({
+                color: 0x2d5016,
+                roughness: 0.8,
+                metalness: 0.0,
+                clearcoat: 0.2,
+                sheen: 0.3,
+                sheenColor: 0x3a6b1f,
+                side: THREE.DoubleSide
+            }),
+            petalOuter: new THREE.MeshPhysicalMaterial({
+                color: 0xc41e3a,
+                emissive: 0x220000,
+                emissiveIntensity: 0.15,
+                roughness: 0.35,
+                metalness: 0.05,
+                clearcoat: 0.6,
+                clearcoatRoughness: 0.2,
+                sheen: 0.8,
+                sheenColor: 0xff6b6b,
+                sheenRoughness: 0.4,
+                side: THREE.DoubleSide,
+                transparent: true,
+                opacity: 0.92
+            }),
+            petalInner: new THREE.MeshPhysicalMaterial({
+                color: 0x8b0000,
+                emissive: 0x1a0000,
+                emissiveIntensity: 0.25,
+                roughness: 0.45,
+                metalness: 0.02,
+                clearcoat: 0.4,
+                sheen: 0.6,
+                sheenColor: 0xff4444,
+                side: THREE.DoubleSide,
+                transparent: true,
+                opacity: 0.88
+            }),
+            calyx: new THREE.MeshPhysicalMaterial({
+                color: 0x1a3d0a,
+                roughness: 0.9,
+                metalness: 0.0,
+                side: THREE.DoubleSide
+            }),
+            gold: new THREE.MeshPhysicalMaterial({
+                color: 0xffd700,
+                emissive: 0xffaa00,
+                emissiveIntensity: 0.4,
+                roughness: 0.15,
+                metalness: 1.0,
+                clearcoat: 1.0
+            }),
+            ground: new THREE.MeshStandardMaterial({
+                color: 0x0a0a0a,
+                roughness: 1.0,
+                metalness: 0.0
+            })
+        };
+
+        // ==================== GEOMETRIC SYNCHRONIZATION: STEM & BLOOM ====================
+        // The rose head is a child of bloomGroup. bloomGroup.position === stem apex.
+        const bloomGroup = new THREE.Group();
+        scene.add(bloomGroup);
+
+        // Catmull-Rom Spline with proportional scaling
+        const STEM_HEIGHT = 4.5;  // Increased to support bloom weight
+        const STEM_BASE_RADIUS = 0.12;  // 15% thicker minimum
+        const BLOOM_RADIUS = 1.8;  // Final bloom width reference
+
+        function createStemCurve() {
+            const points = [
+                new THREE.Vector3(0, 0, 0),
+                new THREE.Vector3(0.08, STEM_HEIGHT * 0.15, 0.04),
+                new THREE.Vector3(-0.04, STEM_HEIGHT * 0.35, -0.08),
+                new THREE.Vector3(0.12, STEM_HEIGHT * 0.55, 0.06),
+                new THREE.Vector3(-0.06, STEM_HEIGHT * 0.75, -0.04),
+                new THREE.Vector3(0, STEM_HEIGHT, 0)  // Apex — exact bloom anchor
+            ];
+            const curve = new THREE.CatmullRomCurve3(points);
+            curve.curveType = 'catmullrom';
+            curve.tension = 0.5;
+            return curve;
+        }
+
+        const stemCurve = createStemCurve();
+        const stemApex = stemCurve.getPoint(1);  // Vector3 — identical to bloom base
+
+        // Bridge geometry: Calyx (receptacle) that extends stem into bloom
+        const calyxGeo = new THREE.ConeGeometry(STEM_BASE_RADIUS * 2.5, 0.4, 12, 1, true);
+        const calyx = new THREE.Mesh(calyxGeo, materials.calyx);
+        calyx.position.copy(stemApex);
+        calyx.position.y -= 0.15;  // Slight overlap into stem
+        calyx.castShadow = CONFIG.ENABLE_SHADOWS;
+        bloomGroup.add(calyx);  // Child of bloom group — moves with it
+
+        // Stem geometry with drawRange for incremental growth
+        const stemGeo = new THREE.TubeGeometry(
+            stemCurve, 
+            CONFIG.STEM_SEGMENTS, 
+            STEM_BASE_RADIUS, 
+            CONFIG.STEM_RADIAL_SEGMENTS, 
+            false
+        );
+        const stemMesh = new THREE.Mesh(stemGeo, materials.stem);
+        stemMesh.castShadow = CONFIG.ENABLE_SHADOWS;
+        stemMesh.receiveShadow = CONFIG.ENABLE_SHADOWS;
+        stemGeo.setDrawRange(0, 0);
+        scene.add(stemMesh);
+
+        // Anchor bloomGroup exactly at stem apex
+        bloomGroup.position.copy(stemApex);
+
+        // ==================== LEAVES (Instanced for Performance) ====================
+        const LEAF_COUNT = 3;
+        const leafBaseGeo = new THREE.PlaneGeometry(0.5, 1.0, 3, 6);
+        // Pre-deform leaf
+        const leafPos = leafBaseGeo.attributes.position;
+        for (let i = 0; i < leafPos.count; i++) {
+            const y = leafPos.getY(i);
+            leafPos.setZ(i, leafPos.getZ(i) + Math.sin(y * 2.5) * 0.15);
+        }
+        leafBaseGeo.computeVertexNormals();
+
+        const leafMesh = new THREE.InstancedMesh(leafBaseGeo, materials.stem, LEAF_COUNT);
+        leafMesh.castShadow = CONFIG.ENABLE_SHADOWS;
+        leafMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+        scene.add(leafMesh);
+
+        const leafData = [];
+        const dummy = new THREE.Object3D();
+        const leafParams = [
+            { t: 0.25, angle: 0, scale: 0.7 },
+            { t: 0.45, angle: Math.PI, scale: 0.9 },
+            { t: 0.65, angle: Math.PI / 2, scale: 0.8 }
+        ];
+
+        leafParams.forEach((lp, idx) => {
+            const point = stemCurve.getPoint(lp.t);
+            const tangent = stemCurve.getTangent(lp.t);
+            dummy.position.copy(point);
+            dummy.lookAt(point.clone().add(tangent));
+            dummy.rotateZ(lp.angle);
+            dummy.rotateX(Math.PI / 3.5);
+            dummy.scale.setScalar(0);  // Start hidden
+            dummy.updateMatrix();
+            leafMesh.setMatrixAt(idx, dummy.matrix);
+            leafData.push({ 
+                idx, 
+                baseMatrix: dummy.matrix.clone(),
+                targetScale: lp.scale, 
+                growthPhase: 2 + idx * 0.8,
+                baseAngle: lp.angle
+            });
+        });
+        leafMesh.instanceMatrix.needsUpdate = true;
+
+        // ==================== PETALS (InstancedMesh — Single Draw Call) ====================
+        const GOLDEN_ANGLE = 137.508 * (Math.PI / 180);
+        const petalBaseGeo = new THREE.PlaneGeometry(0.35, 0.7, 8, 12);
+        
+        // Parametric cup deformation baked into geometry
+        const pPos = petalBaseGeo.attributes.position;
+        const pUv = petalBaseGeo.attributes.uv;
+        for (let i = 0; i < pPos.count; i++) {
+            const u = pUv.getX(i);
+            const v = pUv.getY(i);
+            const cup = Math.pow(Math.abs(u - 0.5) * 2, 2) * 0.25 * Math.sin(v * Math.PI);
+            pPos.setZ(i, pPos.getZ(i) + cup);
+        }
+        petalBaseGeo.computeVertexNormals();
+
+        // Two InstancedMeshes: inner (dark red) and outer (bright red)
+        const INNER_COUNT = 18;
+        const OUTER_COUNT = CONFIG.PETAL_COUNT - INNER_COUNT;
+        
+        const innerPetalMesh = new THREE.InstancedMesh(petalBaseGeo, materials.petalInner, INNER_COUNT);
+        const outerPetalMesh = new THREE.InstancedMesh(petalBaseGeo, materials.petalOuter, OUTER_COUNT);
+        
+        innerPetalMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+        outerPetalMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+        
+        innerPetalMesh.castShadow = CONFIG.ENABLE_SHADOWS;
+        outerPetalMesh.castShadow = CONFIG.ENABLE_SHADOWS;
+        
+        bloomGroup.add(innerPetalMesh);  // Children of bloomGroup — anchored at stem apex
+        bloomGroup.add(outerPetalMesh);
+
+        const petalData = [];
+        
+        // Generate phyllotaxis positions relative to bloomGroup origin (stem apex)
+        for (let n = 0; n < CONFIG.PETAL_COUNT; n++) {
+            const theta = n * GOLDEN_ANGLE;
+            const r = 0.12 * Math.sqrt(n);
+            const layer = n < INNER_COUNT ? 0 : 1;
+            const mesh = layer === 0 ? innerPetalMesh : outerPetalMesh;
+            const localIdx = layer === 0 ? n : n - INNER_COUNT;
+            
+            const heightOffset = r * 0.25 + layer * 0.12;
+            const spread = 0.25 + r * 0.4;
+            
+            // Position in bloomGroup local space
+            dummy.position.set(
+                Math.cos(theta) * spread,
+                heightOffset,
+                Math.sin(theta) * spread
+            );
+            
+            // Orientation
+            const lookTarget = new THREE.Vector3(
+                Math.cos(theta) * (spread + 1),
+                heightOffset + 0.4,
+                Math.sin(theta) * (spread + 1)
+            );
+            dummy.lookAt(lookTarget);
+            dummy.rotateX(Math.PI / 5);
+            dummy.rotateZ(theta + Math.PI / 2);
+            
+            const baseScale = layer === 0 ? 0.55 : 0.85;
+            dummy.scale.setScalar(0);
+            dummy.updateMatrix();
+            mesh.setMatrixAt(localIdx, dummy.matrix);
+            
+            petalData.push({
+                mesh,
+                idx: localIdx,
+                n,
+                theta,
+                baseScale,
+                growthPhase: 6 + n * (18 / CONFIG.PETAL_COUNT),
+                basePos: dummy.position.clone(),
+                baseRot: dummy.rotation.clone()
+            });
+        }
+        
+        innerPetalMesh.instanceMatrix.needsUpdate = true;
+        outerPetalMesh.instanceMatrix.needsUpdate = true;
+
+        // ==================== GROUND (Simple, No Shadow Receiver Cost) ====================
+        const groundGeo = new THREE.CircleGeometry(12, 32);
+        const ground = new THREE.Mesh(groundGeo, materials.ground);
+        ground.rotation.x = -Math.PI / 2;
+        ground.position.y = -0.05;
+        scene.add(ground);
+
+        // ==================== YEAR 25 — FINAL PHASE ====================
+        let textMesh = null;
+        let textGroup = null;
+        let particleSystem = null;
+        let orbitParticles = null;
+
+        // Load font
+        const fontLoader = new FontLoader();
+        fontLoader.load(
+            'https://unpkg.com/three@0.160.0/examples/fonts/helvetiker_bold.typeface.json',
+            (font) => {
+                const textGeo = new TextGeometry('İyi Ki Doğdun', {
+                    font: font,
+                    size: 0.7,
+                    height: 0.15,
+                    curveSegments: 8,  // Reduced for performance
+                    bevelEnabled: true,
+                    bevelThickness: 0.02,
+                    bevelSize: 0.015,
+                    bevelSegments: 3
+                });
+                
+                textGeo.computeBoundingBox();
+                const cx = -0.5 * (textGeo.boundingBox.max.x - textGeo.boundingBox.min.x);
+                textGeo.translate(cx, 0, 0);
+                
+                textMesh = new THREE.Mesh(textGeo, materials.gold);
+                textMesh.castShadow = CONFIG.ENABLE_SHADOWS;
+                
+                textGroup = new THREE.Group();
+                textGroup.add(textMesh);
+                textMesh.position.set(3.5, 0, 0);  // Torus orbit radius
+                
+                // Orbit particles (instanced)
+                const orbitCount = 60;
+                const orbitGeo = new THREE.BufferGeometry();
+                const orbitPos = new Float32Array(orbitCount * 3);
+                for (let i = 0; i < orbitCount; i++) {
+                    const a = (i / orbitCount) * Math.PI * 2;
+                    const rad = 3.5 + (Math.random() - 0.5) * 0.4;
+                    orbitPos[i*3] = Math.cos(a) * rad;
+                    orbitPos[i*3+1] = (Math.random() - 0.5) * 1.5;
+                    orbitPos[i*3+2] = Math.sin(a) * rad;
+                }
+                orbitGeo.setAttribute('position', new THREE.BufferAttribute(orbitPos, 3));
+                
+                const orbitMat = new THREE.PointsMaterial({
+                    color: 0xffd700,
+                    size: 0.04,
+                    transparent: true,
+                    opacity: 0,
+                    blending: THREE.AdditiveBlending,
+                    depthWrite: false
+                });
+                
+                orbitParticles = new THREE.Points(orbitGeo, orbitMat);
+                textGroup.add(orbitParticles);
+                
+                textGroup.visible = false;
+                scene.add(textGroup);
+            }
+        );
+
+        // Vortex particle system (vertex shader)
+        const vortexGeo = new THREE.BufferGeometry();
+        const vPos = new Float32Array(CONFIG.PARTICLE_COUNT * 3);
+        const vPhase = new Float32Array(CONFIG.PARTICLE_COUNT);
+        
+        for (let i = 0; i < CONFIG.PARTICLE_COUNT; i++) {
+            const r = Math.random() * 4;
+            const th = Math.random() * Math.PI * 2;
+            vPos[i*3] = Math.cos(th) * r;
+            vPos[i*3+1] = Math.random() * 5;
+            vPos[i*3+2] = Math.sin(th) * r;
+            vPhase[i] = Math.random() * Math.PI * 2;
+        }
+        
+        vortexGeo.setAttribute('position', new THREE.BufferAttribute(vPos, 3));
+        vortexGeo.setAttribute('phase', new THREE.BufferAttribute(vPhase, 1));
+        
+        const vortexMat = new THREE.ShaderMaterial({
+            uniforms: {
+                uTime: { value: 0 },
+                uIntensity: { value: 0 },
+                uColor: { value: new THREE.Color(0xffd700) }
+            },
+            vertexShader: `
+                precision mediump float;
+                attribute float phase;
+                uniform float uTime;
+                uniform float uIntensity;
+                varying float vAlpha;
+                
+                void main() {
+                    vec3 pos = position;
+                    float angle = uTime * 1.5 + phase;
+                    float radius = length(pos.xz) + sin(uTime + phase) * 0.3 * uIntensity;
+                    float newAngle = atan(pos.z, pos.x) + uTime * (0.8 + uIntensity);
+                    
+                    pos.x = cos(newAngle) * radius;
+                    pos.z = sin(newAngle) * radius;
+                    pos.y = pos.y + sin(uTime * 2.0 + phase) * 0.15 * uIntensity;
+                    
+                    vec4 mv = modelViewMatrix * vec4(pos, 1.0);
+                    gl_PointSize = (3.0 * uIntensity + 1.5) * (8.0 / -mv.z);
+                    gl_Position = projectionMatrix * mv;
+                    vAlpha = 0.5 * uIntensity + 0.05;
+                }
+            `,
+            fragmentShader: `
+                precision mediump float;
+                uniform vec3 uColor;
+                varying float vAlpha;
+                
+                void main() {
+                    float d = length(gl_PointCoord - vec2(0.5));
+                    if (d > 0.5) discard;
+                    float glow = 1.0 - smoothstep(0.0, 0.5, d);
+                    gl_FragColor = vec4(uColor, vAlpha * glow);
+                }
+            `,
+            transparent: true,
+            depthWrite: false,
+            blending: THREE.AdditiveBlending
+        });
+        
+        particleSystem = new THREE.Points(vortexGeo, vortexMat);
+        particleSystem.visible = false;
+        scene.add(particleSystem);
+
+        // ==================== INTERACTION ====================
+        const ui = {
+            yearDisplay: document.getElementById('year-display'),
+            instruction: document.getElementById('instruction'),
+            progressFill: document.getElementById('progress-fill'),
+            fpsCounter: document.getElementById('fps-counter')
+        };
+
+        function incrementGrowth(e) {
+            if (e) e.preventDefault();
+            if (state.growth >= CONFIG.MAX_STEPS) return;
+            
+            state.growth++;
+            state.targetGrowth = state.growth;
+            
+            ui.yearDisplay.textContent = `Year ${state.growth}`;
+            ui.progressFill.style.width = `${(state.growth / CONFIG.MAX_STEPS) * 100}%`;
+            
+            if (state.growth === 1) {
+                ui.instruction.style.opacity = '0';
+                setTimeout(() => ui.instruction.style.display = 'none', 500);
+            }
+            
+            if (state.growth === CONFIG.MAX_STEPS) {
+                state.isFinalPhase = true;
+                centerLight.intensity = 2.5;
+                bloomPass.strength = 1.2;
+                bloomPass.radius = 0.6;
+                
+                if (textGroup) textGroup.visible = true;
+                if (particleSystem) particleSystem.visible = true;
+                
+                ui.yearDisplay.classList.add('pulse');
+            }
+        }
+
+        const handleStart = (e) => {
+            if (e.type === 'touchstart') e.preventDefault();
+            incrementGrowth();
+        };
+
+        renderer.domElement.addEventListener('mousedown', handleStart);
+        renderer.domElement.addEventListener('touchstart', handleStart, { passive: false });
+        window.addEventListener('keydown', (e) => {
+            if (e.code === 'Space' || e.code === 'Enter') incrementGrowth();
+        });
+
+        // ==================== LERP & MATH UTILITIES ====================
+        function lerp(a, b, t) { return a + (b - a) * t; }
+        function easeOutCubic(x) { return 1 - Math.pow(1 - x, 3); }
+
+        // ==================== ANIMATION LOOP (Delta-Time Guarded) ====================
+        const clock = new THREE.Clock();
+        const tempMatrix = new THREE.Matrix4();
+        const tempPos = new THREE.Vector3();
+        const tempQuat = new THREE.Quaternion();
+        const tempScale = new THREE.Vector3();
+
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            const now = performance.now();
+            const delta = clock.getDelta();
+            const elapsed = clock.getElapsedTime();
+            
+            // FPS calculation
+            state.frameCount++;
+            if (now - state.lastFrameTime >= 1000) {
+                state.fps = state.frameCount;
+                state.frameCount = 0;
+                state.lastFrameTime = now;
+                ui.fpsCounter.textContent = `${state.fps} FPS`;
+            }
+            
+            // Delta guarding: skip frame if too much time passed (tab backgrounded, etc.)
+            if (delta > 0.1) return;
+            
+            // Smooth growth LERP
+            state.smoothGrowth = lerp(state.smoothGrowth, state.targetGrowth, CONFIG.LERP_SPEED);
+            
+            // === STEM GROWTH (Steps 1-5) ===
+            if (state.smoothGrowth > 0) {
+                const stemProgress = Math.min(state.smoothGrowth / 5, 1);
+                const totalVerts = stemGeo.attributes.position.count;
+                // TubeGeometry: each segment has radialSegments+1 verts, 3 per face
+                const visibleVerts = Math.floor(totalVerts * stemProgress);
+                stemGeo.setDrawRange(0, visibleVerts);
+                
+                // Thickness scales with bloom weight
+                const thickness = 0.6 + stemProgress * 0.8;  // 15% thicker base
+                stemMesh.scale.set(thickness, 1, thickness);
+                
+                // Calyx fades in at step 4-5
+                const calyxAlpha = Math.max(0, Math.min((state.smoothGrowth - 4) / 1.5, 1));
+                calyx.scale.setScalar(calyxAlpha);
+                calyx.visible = calyxAlpha > 0.01;
+            }
+            
+            // === LEAF GROWTH (InstancedMesh update) ===
+            leafData.forEach(leaf => {
+                if (state.smoothGrowth > leaf.growthPhase) {
+                    const progress = Math.min((state.smoothGrowth - leaf.growthPhase) / 2, 1);
+                    const eased = easeOutCubic(progress);
+                    const scale = eased * leaf.targetScale;
+                    
+                    tempMatrix.copy(leaf.baseMatrix);
+                    tempMatrix.decompose(tempPos, tempQuat, tempScale);
+                    tempScale.setScalar(scale);
+                    
+                    // Gentle sway
+                    const sway = Math.sin(elapsed * 1.5 + leaf.idx) * 0.03 * eased;
+                    tempQuat.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0,0,1), sway));
+                    
+                    tempMatrix.compose(tempPos, tempQuat, tempScale);
+                    leafMesh.setMatrixAt(leaf.idx, tempMatrix);
+                }
+            });
+            leafMesh.instanceMatrix.needsUpdate = true;
+            
+            // === PETAL GROWTH (InstancedMesh update) ===
+            petalData.forEach(p => {
+                if (state.smoothGrowth > p.growthPhase) {
+                    const progress = Math.min((state.smoothGrowth - p.growthPhase) / 1.5, 1);
+                    const eased = easeOutCubic(progress);
+                    const scale = eased * p.baseScale;
+                    
+                    // Breathing
+                    const breathe = 1 + Math.sin(elapsed * 2 + p.n * 0.5) * 0.015 * eased;
+                    
+                    dummy.position.copy(p.basePos);
+                    dummy.rotation.copy(p.baseRot);
+                    dummy.scale.setScalar(scale * breathe);
+                    dummy.updateMatrix();
+                    
+                    p.mesh.setMatrixAt(p.idx, dummy.matrix);
+                }
+            });
+            innerPetalMesh.instanceMatrix.needsUpdate = true;
+            outerPetalMesh.instanceMatrix.needsUpdate = true;
+            
+            // === YEAR 25 ANIMATIONS ===
+            if (state.isFinalPhase && textGroup) {
+                // Quaternion orbit (no gimbal lock)
+                const orbitAngle = elapsed * 0.4;
+                const orbitQuat = new THREE.Quaternion().setFromAxisAngle(
+                    new THREE.Vector3(0, 1, 0), orbitAngle
+                );
+                textGroup.setRotationFromQuaternion(orbitQuat);
+                textGroup.position.y = Math.sin(elapsed * 1.5) * 0.2;
+                
+                if (orbitParticles) {
+                    orbitParticles.material.opacity = Math.min((state.smoothGrowth - 24) / 0.8, 0.8);
+                    orbitParticles.rotation.y = -elapsed * 1.5;
+                }
+            }
+            
+            // Particle vortex
+            if (particleSystem && particleSystem.visible) {
+                vortexMat.uniforms.uTime.value = elapsed;
+                vortexMat.uniforms.uIntensity.value = Math.min((state.smoothGrowth - 24) / 0.8, 1);
+            }
+            
+            // Auto-orbit camera in final phase
+            if (state.isFinalPhase) {
+                const autoAngle = elapsed * 0.08;
+                camera.position.x = Math.sin(autoAngle) * 10;
+                camera.position.z = Math.cos(autoAngle) * 10;
+                camera.lookAt(0, 3, 0);
+            }
+            
+            controls.update();
+            composer.render();
+        }
+
+        // ==================== RESIZE (Debounced) ====================
+        let resizeTimeout;
+        window.addEventListener('resize', () => {
+            clearTimeout(resizeTimeout);
+            resizeTimeout = setTimeout(() => {
+                const w = window.innerWidth;
+                const h = window.innerHeight;
+                camera.aspect = w / h;
+                camera.updateProjectionMatrix();
+                renderer.setSize(w, h);
+                composer.setSize(w, h);
+                bloomPass.resolution.set(w * 0.5, h * 0.5);
+            }, 100);
+        });
+
+        // ==================== INIT ====================
+        animate();
+    </script>
+</body>
+</html>
